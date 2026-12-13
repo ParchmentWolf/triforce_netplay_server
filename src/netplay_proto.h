@@ -49,8 +49,7 @@ enum {
                          0 none: the title, a load), then the map's name (NP_MAP_NAME bytes, NUL-padded) and u8 NP_WHERE_*, when
                          any of them changes (a build of the first protocol 10 sent the name alone; 10's first, the scene alone) */
     NP_AUDIENCE = 15, /* s->c: u32 bits of the player ids in your scene (bit 1 << id), when it changes. None: send no poses */
-    NP_MOTION = 16,   /* c->s: NpMotion, then the skeleton's whole pose (the game's host/netplay_skel.c, its first byte 0x82)
-                         or, without it, what changed in the animation (the game's netplay_anim.h), nothing when nothing did;
+    NP_MOTION = 16,   /* c->s: NpMotion, then the skeleton's whole pose (the game's host/netplay_skel.c, its first byte 0x82);
                          s->c: u8 sender, the same. Every network tick while the audience is not empty; relayed
                          only within the sender's scene. Where the player is and how they move: nothing else */
     NP_EVENT = 17,    /* c->s: u16 kind (NP_EV_*), data; s->c: u8 sender, u16 kind, data. Relayed to the lobby's others, or
@@ -123,14 +122,83 @@ enum {
        hand-over moves the whole group. A server before relays it to the whole lobby (a kind it does not know): each game drops
        it, and the bosses there are plain enemies (NP_OBJ_BOSS unknown) */
     NP_EV_OBJ_GROUP = 12,
+    /* the enemies a game makes on its own that the enemy sync leaves to each game (the field's Stalchildren and Poes, the
+       Peahat's larvae: host/netplay_spawns.c): NpObjs (the map), then its count NpSpawn; each other game in that place (either
+       age) makes a free copy of its own of each, as it is made. Relayed to the whole lobby by every server (a kind it does not
+       know); a build before drops it */
+    NP_EV_SPAWN = 13,
+    /* a boss's brain and action verbs as its owner's game set and asked them (host/netplay_mobs.c, step 2 of the boss plan:
+       Squadala's native boss sync, docs/dungeons-boss.md): NpObjs (the map), then its count NpBossVerb, each once, in the
+       owner's order. Each other game in that map whose copy of the boss is the sender's at that epoch puts them into its own
+       AI through the same two game functions, so its AI is in the owner's state (a hit on its weak point counts there as in
+       the owner's game). Relayed to the whole lobby by every server (a kind it does not know); a build before drops it */
+    NP_EV_BOSS_VERB = 14,
+    /* the lobby's play as its maker chose it (the NetPlay tab's scaling rows: gpu/vk/vk_menu.cpp): NpLobbyPlay, said by the
+       maker every 3 s and by any player holding it once the maker has gone quiet, so a player who joins late has it. A kind of
+       its own, not in NpRules (4 bytes the servers check, its spare bits too few): relayed to the whole lobby by every server;
+       a build before drops it */
+    NP_EV_LOBBY_PLAY = 15,
+    /* a boss's hatchlings as the boss's owner's game made them (host/netplay_mobs.c: Gohma's larvae, each player's set, Amber's
+       12-11 ask): NpObjs (the map), then its count NpHatch; each other game in that map whose Link is near makes one of its own
+       there, of its own set (listed and synced as its set's enemy), so every player in the fight has a set. Relayed to the whole
+       lobby by every server (a kind it does not know); a build before drops it */
+    NP_EV_MINION_HATCH = 16,
 };
 typedef struct {
+    uint8_t minion;    /* (its index in host/netplay_bosses.h npb_set_minion_name) */
+    uint8_t pad[3];
+    float pos[3];
+} NpHatch;
+_Static_assert(sizeof(NpHatch) == 16, "NpHatch is sent as it is: no padding");
+#define NP_HATCH_EVENT_MOST 16   /* (an event's entries at most) */
+typedef struct {
+    uint8_t version;     /* (3: scaling in twentieths, modes; 2 (12-12, #58): tenths, every row Times Player; 1 (12-11): whole
+                            settings 0 to 3 (x the players), taken as Add Per Player) */
+    uint8_t modes;       /* (NP_PLAY_MODE_*: the enemy rows' in bits 0-1, the boss rows' in bits 2-3; 0 in version 1 and 2) */
+    uint8_t scaling[6];  /* (NP_PLAY_*, in twentieths of a setting (the sliders' 0.00 to 10.00 by 0.05: 0 to 200); 0 the game's own) */
+} NpLobbyPlay;
+_Static_assert(sizeof(NpLobbyPlay) == 8, "NpLobbyPlay is sent as it is: no padding");
+enum { NP_PLAY_ENEMY_HP = 0, NP_PLAY_ENEMY_DAMAGE, NP_PLAY_ENEMY_SPEED, NP_PLAY_BOSS_HP, NP_PLAY_BOSS_DAMAGE, NP_PLAY_BOSS_SPEED };
+/* (Amber's 12-12 Enemy Scale and Boss Scale rows: how a row's setting v becomes its multiplier with P players in the map; v = 0 is
+   the game's own in every mode) Static: 100% + v x 100%; Add Per Player: 100% + v x 100% x (P - 1); Times Player: 100% + v x 100% x P */
+enum { NP_PLAY_MODE_STATIC = 0, NP_PLAY_MODE_ADD_PER_PLAYER = 1, NP_PLAY_MODE_TIMES_PLAYER = 2 };
+#define NP_PLAY_STEPS_MOST 200   /* (a setting past 10.00 taken as a mistake: the game's own) */
+typedef struct {
+    uint64_t key;      /* (the boss's: its NpObj key, kind 0) */
+    uint32_t seq;      /* (the sender's verbs of it, counted from 1 for each run of it it owns) */
+    uint16_t epoch;    /* (the run of it the sender owns, as its OWNER said) */
+    uint8_t what;      /* (NP_VERB_BRAIN: its brain verb was set; NP_VERB_ACTION: an action verb was asked) */
+    uint8_t arg;       /* (a brain verb's force; an action's "the verb changed") */
+    int32_t verb;
+    uint32_t pad;
+    uint8_t request[96];   /* (an action's request, the game's 0x60 bytes as asked: its asking node and plug are each game's own) */
+} NpBossVerb;
+_Static_assert(sizeof(NpBossVerb) == 120, "NpBossVerb is sent as it is: no padding");
+enum { NP_VERB_BRAIN = 0, NP_VERB_ACTION = 1 };
+#define NP_BOSS_VERBS_EVENT_MOST 32   /* (an event's entries at most) */
+typedef struct {
+    uint32_t id;       /* (the maker's own count: with the event's sender, one spawn in every game) */
+    uint8_t step;      /* (NP_SPAWN_MADE: it appeared there; NP_SPAWN_GONE: it left its maker's game alive, its copies go too) */
+    uint8_t pad[3];
+    char name[40];     /* (its actor's name, Enemy_...: terminated) */
+    float pos[3];
+    float yaw;         /* (radians about the up axis: atan2 of its rows' [2] and [0]) */
+} NpSpawn;
+_Static_assert(sizeof(NpSpawn) == 64, "NpSpawn is sent as it is: no padding");
+enum { NP_SPAWN_MADE = 0, NP_SPAWN_GONE = 1 };
+#define NP_SPAWN_NAME 40
+#define NP_SPAWNS_EVENT_MOST 32   /* (an event's entries at most) */
+typedef struct {
     uint8_t len;       /* (the name's length, 1 to NP_SOUND_NAME_MOST) */
-    uint8_t flags;     /* (NP_SOUND_OCARINA: an Ocarina note, the game's "Ocarina" sound user's) */
+    uint8_t flags;     /* (NP_SOUND_OCARINA: an Ocarina note, the game's "Ocarina" sound user's; NP_SOUND_PIECE: a piece's in
+                          the hand slot NP_SOUND_SLOT(flags) (the Deku Stick's, the hammer's, the Slingshot's...), its own sound
+                          user's; a build before plays it on the puppet's user, which has it not: nothing) */
     char name[54];     /* (the asset's name: letters, digits and '_'; not terminated) */
 } NpSound;
 _Static_assert(sizeof(NpSound) == 56, "NpSound is sent as it is: no padding");
-enum { NP_SOUND_OCARINA = 1 };
+enum { NP_SOUND_OCARINA = 1, NP_SOUND_PIECE = 2 };
+#define NP_SOUND_SLOT(flags) (((flags) >> 4) & 7)
+#define NP_SOUND_PIECE_OF(slot) ((uint8_t)(NP_SOUND_PIECE | ((slot) & 7) << 4))
 #define NP_SOUND_NAME_MOST 54
 #define NP_SOUNDS_EVENT_MOST 32   /* (an event's entries at most) */
 typedef struct {
