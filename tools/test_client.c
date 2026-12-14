@@ -922,7 +922,8 @@ static int down_mode(const char *lobby, const char *password, const char *map, i
     me.rot[3] = 1;
     int have = 0, revived = 0, looks = 0;
     long long until = now_ms() + (long long)secs * 1000, next = 0, down_next = 0;
-    while (now_ms() < until && !revived) {
+    long long up_until = 0;   /* (revived: its revive told, then 10 s more posed there) */
+    while (now_ms() < until && (!revived || now_ms() < up_until)) {
         uint8_t t, *pl;
         size_t n;
         while (recv_frame(&c, 10, &t, &pl, &n)) {
@@ -935,11 +936,15 @@ static int down_mode(const char *lobby, const char *password, const char *map, i
                 printf("looks as player %u\n", pl[0]), fflush(stdout);
             } else if (t == NP_EVENT && n == 3 + sizeof(NpRevive) && (pl[1] | pl[2] << 8) == NP_EV_REVIVE) {
                 printf("player %u gave a fairy to player %u%s\n", pl[0], pl[3], pl[3] == c.id ? " (us): revived" : ""), fflush(stdout);
-                revived = pl[3] == c.id;
+                if (pl[3] == c.id && !revived) {
+                    const uint8_t rv[2] = {(uint8_t)NP_EV_REVIVING, (uint8_t)(NP_EV_REVIVING >> 8)};
+                    send_frame(&c, NP_EVENT, rv, sizeof rv), revived = 1, up_until = now_ms() + 10000;
+                    printf("told the lobby our revive\n"), fflush(stdout);
+                }
             }
         }
         if (have && now_ms() >= next) next = now_ms() + 66, me.tick++, send_frame(&c, NP_MOTION, &me, sizeof me);
-        if (have && now_ms() >= down_next) {
+        if (have && !revived && now_ms() >= down_next) {
             down_next = now_ms() + 500;
             NpFairy d = {{0, 0, 0}, 0, 0, {NP_FAIRY_DOWN, 0}};
             uint8_t m[2 + sizeof d] = {(uint8_t)NP_EV_FAIRY, (uint8_t)(NP_EV_FAIRY >> 8)};
