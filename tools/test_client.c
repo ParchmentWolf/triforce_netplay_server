@@ -917,7 +917,9 @@ static int fairy_mode(const char *lobby, const char *password, const char *map, 
     scene_map(&c, map);
     printf("in lobby %s, map %s: waiting for a player's motion\n", lobby, map);
     float at[3] = {0, 0, 0};
-    int have = 0;
+    int have = 0, who = 0;
+    const int heals = getenv("FAIRY_HEAL") != NULL;   /* (every 10 s: into them, and a heal of 3 hearts) */
+    long long heal_next = now_ms() + 10000;
     long long until = now_ms() + (long long)secs * 1000, next = 0;
     while (now_ms() < until) {
         uint8_t t, *pl;
@@ -925,14 +927,25 @@ static int fairy_mode(const char *lobby, const char *password, const char *map, 
         while (recv_frame(&c, 10, &t, &pl, &n))
             if (t == NP_MOTION && n >= 1 + sizeof(NpMotion)) {
                 NpMotion m;
-                memcpy(&m, pl + 1, sizeof m), memcpy(at, m.pos, sizeof at);
+                memcpy(&m, pl + 1, sizeof m), memcpy(at, m.pos, sizeof at), who = pl[0];
                 if (!have) printf("player %u at %.2f %.2f %.2f: the fairy flies round them\n", pl[0], at[0], at[1], at[2]);
                 have = 1;
             }
         if (have && now_ms() >= next) {
             next = now_ms() + 66;
             const double a = now_ms() / 1000.0;
-            NpFairy f = {{at[0] + 2.0f * (float)cos(a), at[1] + 1.5f, at[2] + 2.0f * (float)sin(a)}, 1, 0, {0, 0}};
+            const long long to_heal = heal_next - now_ms();
+            const float r = heals && to_heal < 1000 ? 2.0f * (float)(to_heal > 0 ? to_heal : 0) / 1000.0f : 2.0f;
+            NpFairy f = {{at[0] + r * (float)cos(a), at[1] + 0.9f + 0.6f * r / 2.0f, at[2] + r * (float)sin(a)}, 1,
+                         (uint8_t)(heals ? 255 - (to_heal > 0 ? to_heal * 255 / 10000 : 0) : 0), {0, 0}};
+            if (heals && to_heal <= 0 && who) {
+                const NpFairyHeal fh = {(uint8_t)who, 12, {0, 0}};
+                uint8_t hm[2 + sizeof fh] = {(uint8_t)NP_EV_FAIRY_HEAL, (uint8_t)(NP_EV_FAIRY_HEAL >> 8)};
+                memcpy(hm + 2, &fh, sizeof fh);
+                send_frame(&c, NP_EVENT, hm, sizeof hm);
+                printf("healed player %d\n", who), fflush(stdout);
+                heal_next = now_ms() + 10000;
+            }
             uint8_t m[2 + sizeof f] = {(uint8_t)NP_EV_FAIRY, (uint8_t)(NP_EV_FAIRY >> 8)};
             memcpy(m + 2, &f, sizeof f);
             send_frame(&c, NP_EVENT, m, sizeof m);
