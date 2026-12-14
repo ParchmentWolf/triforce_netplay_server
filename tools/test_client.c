@@ -20,6 +20,7 @@
      test-client seed [host] [port]                  a randomizer lobby's seed: none at first, the first whole one kept (its hash
                                                      checked) and told to all, a second refused, a late joiner fetching it a part
                                                      at a time; a vanilla lobby has none
+     test-client down LOBBY PASSWORD MAP [seconds] [host] [port]    a stand-in player down 1.5 m by the first player in MAP
      test-client fairy LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player's fairy circling the first player in MAP
      test-client seed-put LOBBY PASSWORD FILE [seconds] [host] [port]   a stand-in player who gives a randomizer lobby (made
                                                      so if there is none) the seed file FILE (OOTRR's seed.ootrr) when it has
@@ -907,6 +908,48 @@ static void print_hash(const char *what, const uint8_t h[32]) {
     for (int i = 0; i < 8; i++) printf("%02x", h[i]);
     printf("\n");
 }
+/* a stand-in player down (NP_FAIRY_DOWN, twice a second) 1.5 m by the first player whose motion comes in MAP, posed there;
+   a fairy given it (NP_EV_REVIVE) printed */
+static int down_mode(const char *lobby, const char *password, const char *map, int secs) {
+    Client c;
+    size_t got;
+    connect_to(&c), hello(&c, "DownBot");
+    CHECK(join(&c, lobby, password, &got) == NP_JOINED, "the lobby");
+    scene_map(&c, map);
+    printf("in lobby %s as player %d, map %s: waiting for a player's motion\n", lobby, c.id, map);
+    NpMotion me;
+    memset(&me, 0, sizeof me);
+    me.rot[3] = 1;
+    int have = 0, revived = 0, looks = 0;
+    long long until = now_ms() + (long long)secs * 1000, next = 0, down_next = 0;
+    while (now_ms() < until && !revived) {
+        uint8_t t, *pl;
+        size_t n;
+        while (recv_frame(&c, 10, &t, &pl, &n)) {
+            if (t == NP_MOTION && n >= 1 + sizeof(NpMotion) && !have) {
+                NpMotion m;
+                memcpy(&m, pl + 1, sizeof m), memcpy(me.pos, m.pos, sizeof me.pos), me.pos[0] += 1.5f, have = 1;
+                printf("player %u at %.2f %.2f %.2f: down beside them\n", pl[0], m.pos[0], m.pos[1], m.pos[2]), fflush(stdout);
+            } else if (t == NP_APPEAR && n > 1 && !looks) {   /* (looks as the first player does) */
+                send_frame(&c, NP_APPEAR, pl + 1, n - 1), looks = 1;
+                printf("looks as player %u\n", pl[0]), fflush(stdout);
+            } else if (t == NP_EVENT && n == 3 + sizeof(NpRevive) && (pl[1] | pl[2] << 8) == NP_EV_REVIVE) {
+                printf("player %u gave a fairy to player %u%s\n", pl[0], pl[3], pl[3] == c.id ? " (us): revived" : ""), fflush(stdout);
+                revived = pl[3] == c.id;
+            }
+        }
+        if (have && now_ms() >= next) next = now_ms() + 66, me.tick++, send_frame(&c, NP_MOTION, &me, sizeof me);
+        if (have && now_ms() >= down_next) {
+            down_next = now_ms() + 500;
+            NpFairy d = {{0, 0, 0}, 0, 0, {NP_FAIRY_DOWN, 0}};
+            uint8_t m[2 + sizeof d] = {(uint8_t)NP_EV_FAIRY, (uint8_t)(NP_EV_FAIRY >> 8)};
+            memcpy(m + 2, &d, sizeof d);
+            send_frame(&c, NP_EVENT, m, sizeof m);
+        }
+    }
+    printf(revived ? "up again\n" : "never revived\n");
+    return revived ? 0 : 1;
+}
 /* a stand-in player's fairy (NP_EV_FAIRY): in MAP (the game's map name), circling 2 m round the first player whose motion
    comes, 1.5 m up, 15 a second for secs, then its end */
 static int fairy_mode(const char *lobby, const char *password, const char *map, int secs) {
@@ -1359,6 +1402,11 @@ int main(int argc, char **argv) {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
+    if (argc >= 5 && !strcmp(argv[1], "down")) {
+        if (argc > 6) host = argv[6];
+        if (argc > 7) port = argv[7];
+        return down_mode(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 120);
+    }
     if (argc >= 5 && !strcmp(argv[1], "fairy")) {
         if (argc > 6) host = argv[6];
         if (argc > 7) port = argv[7];
