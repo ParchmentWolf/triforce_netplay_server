@@ -20,6 +20,7 @@
      test-client seed [host] [port]                  a randomizer lobby's seed: none at first, the first whole one kept (its hash
                                                      checked) and told to all, a second refused, a late joiner fetching it a part
                                                      at a time; a vanilla lobby has none
+     test-client fairy LOBBY PASSWORD MAP [seconds] [host] [port]   a stand-in player's fairy circling the first player in MAP
      test-client seed-put LOBBY PASSWORD FILE [seconds] [host] [port]   a stand-in player who gives a randomizer lobby (made
                                                      so if there is none) the seed file FILE (OOTRR's seed.ootrr) when it has
                                                      none, then stays (who comes and goes printed)
@@ -906,6 +907,45 @@ static void print_hash(const char *what, const uint8_t h[32]) {
     for (int i = 0; i < 8; i++) printf("%02x", h[i]);
     printf("\n");
 }
+/* a stand-in player's fairy (NP_EV_FAIRY): in MAP (the game's map name), circling 2 m round the first player whose motion
+   comes, 1.5 m up, 15 a second for secs, then its end */
+static int fairy_mode(const char *lobby, const char *password, const char *map, int secs) {
+    Client c;
+    size_t got;
+    connect_to(&c), hello(&c, "FairyBot");
+    CHECK(join(&c, lobby, password, &got) == NP_JOINED, "the lobby");
+    scene_map(&c, map);
+    printf("in lobby %s, map %s: waiting for a player's motion\n", lobby, map);
+    float at[3] = {0, 0, 0};
+    int have = 0;
+    long long until = now_ms() + (long long)secs * 1000, next = 0;
+    while (now_ms() < until) {
+        uint8_t t, *pl;
+        size_t n;
+        while (recv_frame(&c, 10, &t, &pl, &n))
+            if (t == NP_MOTION && n >= 1 + sizeof(NpMotion)) {
+                NpMotion m;
+                memcpy(&m, pl + 1, sizeof m), memcpy(at, m.pos, sizeof at);
+                if (!have) printf("player %u at %.2f %.2f %.2f: the fairy flies round them\n", pl[0], at[0], at[1], at[2]);
+                have = 1;
+            }
+        if (have && now_ms() >= next) {
+            next = now_ms() + 66;
+            const double a = now_ms() / 1000.0;
+            NpFairy f = {{at[0] + 2.0f * (float)cos(a), at[1] + 1.5f, at[2] + 2.0f * (float)sin(a)}, 1, 0, {0, 0}};
+            uint8_t m[2 + sizeof f] = {(uint8_t)NP_EV_FAIRY, (uint8_t)(NP_EV_FAIRY >> 8)};
+            memcpy(m + 2, &f, sizeof f);
+            send_frame(&c, NP_EVENT, m, sizeof m);
+        }
+    }
+    NpFairy f = {{0, 0, 0}, 0, 0, {0, 0}};
+    uint8_t m[2 + sizeof f] = {(uint8_t)NP_EV_FAIRY, (uint8_t)(NP_EV_FAIRY >> 8)};
+    memcpy(m + 2, &f, sizeof f);
+    send_frame(&c, NP_EVENT, m, sizeof m);
+    printf("the fairy ended\n");
+    return 0;
+}
+
 static int seed_put_mode(const char *lobby, const char *password, const char *path, int secs) {
     size_t n, got;
     const uint8_t *file = read_all(path, &n);
@@ -1306,6 +1346,11 @@ int main(int argc, char **argv) {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
+    if (argc >= 5 && !strcmp(argv[1], "fairy")) {
+        if (argc > 6) host = argv[6];
+        if (argc > 7) port = argv[7];
+        return fairy_mode(argv[2], argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 60);
+    }
     if (argc >= 5 && !strcmp(argv[1], "seed-put")) {
         if (argc > 6) host = argv[6];
         if (argc > 7) port = argv[7];
