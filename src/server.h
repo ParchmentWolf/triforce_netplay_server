@@ -14,7 +14,11 @@
    their boss (GROUP), under the bosses' own rules (below). Every frame is checked for its size and its state; a connection
    over its byte rate is closed.
 
-   Usage: triforce-coop-server [--port N] [--bind ADDR] [--max-lobbies N] */
+   The whole server is this header, included once: by src/main.c (the server on its own: its usage there) and by Triforce
+   (host/netplay_host.c, a Host button's server inside the game; the same file there as host/netplay_server.h).
+   np_server_run serves until *stop is set; then each connection is told NP_ERR_ENDED and closed. */
+#ifndef NETPLAY_SERVER_H
+#define NETPLAY_SERVER_H
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -217,12 +221,15 @@ static long long now_ms(void) {
 #endif
 }
 
+static void (*np_server_log)(const char *line);   /* (its lines elsewhere: the game's log) */
+
 static void say(const char *fmt, ...) {
     char line[512];
     va_list a;
     va_start(a, fmt);
     vsnprintf(line, sizeof line, fmt, a);
     va_end(a);
+    if (np_server_log) return np_server_log(line);
     time_t t = time(NULL);
     char ts[32];
     strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", localtime(&t));
@@ -1367,7 +1374,14 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
                 if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
                     send_frame(&conns[i], NP_EVENT, &c->id, 1, p, n);
         } else if (np_obj_entry((unsigned)(p[0] | p[1] << 8))) on_objs(c, (unsigned)(p[0] | p[1] << 8), p + 2, n - 2);   /* (the enemies: the server's) */
-        else to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
+        else {
+            if ((p[0] | p[1] << 8) == NP_EV_NAME && n == 2 + NP_NAME) {   /* (a new name: kept as the player's, for JOINED's lists) */
+                char name[NP_NAME + 1];
+                if (!take_text(p + 2, NP_NAME, name, 0)) return;
+                if (strcmp(name, c->name)) say("%s (%s) is now %s", c->name, c->addr, name), snprintf(c->name, sizeof c->name, "%s", name);
+            }
+            to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
+        }
         return;
     case NP_SAVE: save_items(c, p, n); return;
     case NP_SAVE_ASK: save_ask(c); return;
@@ -1475,22 +1489,8 @@ static void accept_all(Sock ls) {
     }
 }
 
-int main(int argc, char **argv) {
-    int port = NP_DEFAULT_PORT;
-    const char *bind_to = NULL;
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--bind") && i + 1 < argc) bind_to = argv[++i];
-        else if (!strcmp(argv[i], "--max-lobbies") && i + 1 < argc) max_lobbies = atoi(argv[++i]);
-        else {
-            fprintf(stderr, "usage: %s [--port N] [--bind ADDR] [--max-lobbies N]\n", argv[0]);
-            return 2;
-        }
-    }
-    if (port <= 0 || port > 65535 || max_lobbies <= 0 || max_lobbies > 4096) {
-        fprintf(stderr, "a port 1-65535 and 1-4096 lobbies, please\n");
-        return 2;
-    }
+/* serves on port (bind_to: an address, NULL all) until *stop is set (NULL: never); 0 stopped, 1 it could not start */
+static int np_server_run(int port, const char *bind_to, volatile int *stop) {
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 1;
@@ -1499,10 +1499,12 @@ int main(int argc, char **argv) {
 #endif
     lobbies = (Lobby *)calloc((size_t)max_lobbies, sizeof *lobbies);
     if (!lobbies) return 1;
+    memset(conns, 0, sizeof conns);
     for (int i = 0; i < MAX_CONNS; i++) conns[i].fd = BAD_SOCK;
     const Sock ls = socket(AF_INET6, SOCK_STREAM, 0);
     if (ls == BAD_SOCK) {
-        perror("socket");
+        say("no socket to listen on");
+        free(lobbies), lobbies = NULL;
         return 1;
     }
     const int on = 1, off = 0;
@@ -1515,19 +1517,21 @@ int main(int argc, char **argv) {
         char mapped[80];
         snprintf(mapped, sizeof mapped, strchr(bind_to, ':') ? "%s" : "::ffff:%s", bind_to);
         if (inet_pton(AF_INET6, mapped, &a.sin6_addr) != 1) {
-            fprintf(stderr, "--bind: not an address: %s\n", bind_to);
-            return 2;
+            say("--bind: not an address: %s", bind_to);
+            sock_close(ls), free(lobbies), lobbies = NULL;
+            return 1;
         }
     }
     if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 32) || !set_nonblocking(ls)) {
-        perror("listen");
+        say("could not listen on port %d (another server on it?)", port);
+        sock_close(ls), free(lobbies), lobbies = NULL;
         return 1;
     }
     say("Triforce co-op server (protocol %d) on port %d, up to %d lobbies of %d", NP_PROTO_VERSION, port, max_lobbies, NP_MAX_PLAYERS);
     say("every connection encrypted (X25519, XChaCha20-Poly1305); lobby passwords never sent");
     struct pollfd fds[MAX_CONNS + 1];
     long long objs_ran = 0;
-    for (;;) {
+    while (!stop || !*stop) {
         int n = 0, who[MAX_CONNS + 1];
         fds[n].fd = ls, fds[n].events = POLLIN, fds[n].revents = 0, who[n++] = -1;
         for (int i = 0; i < MAX_CONNS; i++)
@@ -1559,4 +1563,30 @@ int main(int argc, char **argv) {
             }
         }
     }
+    /* (stopped: everyone told the session ended, given a second to take it, then closed) */
+    sock_close(ls);
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (conns[i].state && !conns[i].closing) send_error(&conns[i], NP_ERR_ENDED, "the host ended the session");
+    for (const long long until = now_ms() + 1000; now_ms() < until;) {
+        int n = 0, who[MAX_CONNS];
+        for (int i = 0; i < MAX_CONNS; i++)
+            if (conns[i].state && conns[i].out_n && conns[i].closing != 2)
+                fds[n].fd = conns[i].fd, fds[n].events = POLLOUT, fds[n].revents = 0, who[n++] = i;
+        if (!n) break;
+        if (poll(fds, (unsigned)n, 50) < 0) break;
+        for (int k = 0; k < n; k++) {
+            if (fds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) conns[who[k]].closing = 2;
+            else if (fds[k].revents & POLLOUT) on_writable(&conns[who[k]]);
+        }
+    }
+    for (int i = 0; i < MAX_CONNS; i++)
+        if (conns[i].state) conn_close(&conns[i]);
+    free(lobbies), lobbies = NULL;
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    say("stopped");
+    return 0;
 }
+
+#endif
