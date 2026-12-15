@@ -1407,6 +1407,22 @@ int main(int argc, char **argv) {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
+    if (argc >= 5 && !strcmp(argv[1], "cleared")) {   /* (a stand-in tells the lobby it and player 1 beat Queen Gohma: NP_EV_CLEARED 0) */
+        Client c;
+        size_t got;
+        connect_to(&c), hello(&c, "ClearBot");
+        CHECK(join(&c, argv[2], argv[3], &got) == NP_JOINED, "the lobby");
+        scene_map(&c, argv[4]);
+        const uint32_t who = 0x6;   /* (players 1 and 2: the game it is beside, and itself) */
+        const uint8_t m[7] = {(uint8_t)NP_EV_CLEARED, (uint8_t)(NP_EV_CLEARED >> 8), 70, (uint8_t)who, 0, 0, 0};   /* (70: Queen Gohma, host/netplay_targets.h) */
+        send_frame(&c, NP_EVENT, m, sizeof m);
+        printf("told the lobby Queen Gohma is beaten, by players 1 and 2\n");
+        const long long until = now_ms() + 8000;
+        uint8_t t, *pl;
+        size_t n;
+        while (now_ms() < until) recv_frame(&c, 50, &t, &pl, &n);
+        return 0;
+    }
     if (argc >= 5 && !strcmp(argv[1], "down")) {
         if (argc > 6) host = argv[6];
         if (argc > 7) port = argv[7];
