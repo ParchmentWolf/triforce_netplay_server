@@ -5,14 +5,17 @@
      test-client objs [host] [port]                  the enemies' owners: the first to have one owns it, samples from its owner
                                                      alone, hits to the owner, its owner leaving hands it over, the dead given to
                                                      a late player, a nearer player asked for, a paused owner's ask answered by
-                                                     its last sample
+                                                     its last sample; another lobby's player passed over, one stunned before its
+                                                     first sample handed over alive, an owner that missed the word told again, a
+                                                     leaver's id, given to another, not taken for having seen the dead die
      test-client boss [host] [port]                  the bosses' owners (NP_OBJ_BOSS, GROUP; about 50 s): a link taken only from
                                                      a game that has both (a chain cut short), a fresh part at once to its root's
                                                      owner, a part asked over to it, the group moved whole (a part the new
                                                      owner's game has not left), no nearer player, a hit that takes life kept, a
                                                      stun's hand-over (not by a paused player, nor within 6 s of the owner's own
                                                      hit on the boss or that part, nor 8 s of the last change; never Twinrova's
-                                                     battle manager's group), a paused owner 2 s, a dead one at once, the finish
+                                                     battle manager's group), a paused owner 2 s (one with no life of its own
+                                                     too), a dead one at once, the finish
                                                      kept, an owner's own event (not while the boss attacks, its pose changes or
                                                      it plays a cut or wait of its own: Gohma's intro and ceiling), the 60 s
                                                      fight a part's hit marks for its group, a root linked under another taking
@@ -715,8 +718,68 @@ static int objs_check(void) {
     for (int k = 0; k < 14; k++) at_place(&a, 100), at_place(&l, 5), obj_heard(&l, 500, NP_EV_OBJ_SAMPLE, &from, &e, &s, &count);
     CHECK(obj_heard_of(&a, 3000, NP_EV_OBJ_STATE, e3, &from, &e, &s) && e.epoch == 2 && s.life == 5,
           "a paused owner: its last sample to the next, unanswered");
+
+    /* (two more lobbies, all in one map: X 200 m from an enemy of Y's, who is 60 m off; Z, of the other lobby with X's id there,
+       3 m from it) */
+    Client x, y, z, next;
+    const uint64_t e4 = 0x6666666666666666ULL, e5 = 0x7777777777777777ULL;
+    connect_to(&x), hello(&x, "Xena");
+    CHECK(join(&x, "objs-near", "a long secret", &n) == NP_JOINED, "Xena makes a second lobby");
+    connect_to(&y), hello(&y, "Yves");
+    CHECK(join(&y, "objs-near", "a long secret", &n) == NP_JOINED, "Yves joins it");
+    connect_to(&z), hello(&z, "Zoe");
+    CHECK(join(&z, "objs-other", "a long secret", &n) == NP_JOINED && z.id == x.id, "Zoe makes a third, with Xena's id there");
+    scene(&x, "HyruleField"), scene(&y, "HyruleField"), scene(&z, "HyruleField");
+    list[0] = obj_of(e4, 0, NP_OBJ_AWAKE), list[1] = obj_of(e5, 0, NP_OBJ_AWAKE);
+    objs_send(&y, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 1);
+    CHECK(obj_heard_of(&y, 3000, NP_EV_OBJ_OWNER, e4, &from, &e, NULL) && e.who == y.id, "an enemy of Yves's");
+    objs_send(&x, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 1), objs_send(&z, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, NULL, 0);
+    obj_posed(buf, e4, 0, 0, 7), objs_send(&y, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    {
+        int stirred = 0;
+        for (int k = 0; k < 9 && !stirred; k++)
+            at_place(&x, 200), at_place(&y, 60), at_place(&z, 3), stirred = obj_heard_of(&y, 500, NP_EV_OBJ_ASK, e4, &from, &e, NULL);
+        CHECK(!stirred, "a player of another lobby by it: nobody to it, its owner not asked");
+    }
+    /* (a stun on one whose owner has sent no sample yet: how much life it has is its owner's to say) */
+    objs_send(&y, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 2);
+    CHECK(obj_heard_of(&y, 3000, NP_EV_OBJ_OWNER, e5, &from, &e, NULL) && e.who == y.id, "a second one, Yves's");
+    objs_send(&x, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 2), at_place(&x, 3);
+    {
+        NpObjHit stun;
+        memset(&stun, 0, sizeof stun);
+        stun.at[0] = 1;
+        e = obj_of(e5, 0, 1), memcpy(buf, &e, sizeof e), memcpy(buf + sizeof e, &stun, sizeof stun);
+        objs_send(&x, NP_EV_OBJ_DAMAGE, NP_VARIANT_CHILD, 0, buf, 1);
+    }
+    CHECK(obj_heard_of(&y, 3000, NP_EV_OBJ_ASK, e5, &from, &e, NULL) && e.who == x.id, "a stun by a player near it: asked over to them");
+    obj_posed(buf, e5, 0, 0, 10), objs_send(&y, NP_EV_OBJ_STATE, NP_VARIANT_CHILD, 0, buf, 1);
+    CHECK(obj_heard_of(&x, 3000, NP_EV_OBJ_STATE, e5, &from, &e, &s) && e.epoch == 1 && s.life == 10,
+          "stunned before its first sample: handed over with the life its owner says");
+    CHECK(obj_heard_of(&x, 3000, NP_EV_OBJ_OWNER, e5, &from, &e, NULL) && e.who == x.id && e.epoch == 1, "and hers");
+    /* (her list a second on still has it at epoch 0: her game missed that) */
+    CHECK(!obj_heard_of(&x, 1200, NP_EV_OBJ_OWNER, e5, &from, &e, NULL), "told once");
+    objs_send(&x, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 2);
+    CHECK(obj_heard_of(&x, 3000, NP_EV_OBJ_OWNER, e5, &from, &e, NULL) && e.who == x.id && e.epoch == 1,
+          "an owner whose list shows it missed the word: told again");
+    /* (E4 dies, seen by both; Xena leaves, and who comes next has her id) */
+    {
+        NpObjWhere w;
+        memset(&w, 0, sizeof w);
+        e = obj_of(e4, 0, NP_REMOVE_DEAD), memcpy(buf, &e, sizeof e), memcpy(buf + sizeof e, &w, sizeof w);
+        objs_send(&y, NP_EV_OBJ_REMOVE, NP_VARIANT_CHILD, 0, buf, 1);
+    }
+    CHECK(obj_heard_of(&x, 3000, NP_EV_OBJ_REMOVE, e4, &from, &e, NULL) && e.who == NP_REMOVE_DEAD, "the first one dies");
+    objs_send(&x, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list + 1, 1), objs_send(&y, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list + 1, 1);
+    send_frame(&x, NP_LEAVE, NULL, 0);
+    connect_to(&next), hello(&next, "Next");
+    CHECK(join(&next, "objs-near", "a long secret", &n) == NP_JOINED && next.id == x.id, "another comes, with the id of one who left");
+    scene(&next, "HyruleField");
+    objs_send(&next, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 1);
+    CHECK(obj_heard_of(&next, 3000, NP_EV_OBJ_REMOVE, e4, &from, &e, NULL) && e.who == NP_REMOVE_DEAD, "what died before they came: dead for them too");
     printf("ok: enemies owned by the first to have them, samples from the owner alone, hits to the owner, its owner leaving hands it "
-           "over with its state, the dead given to a late player, a nearer player asked for, a paused owner's unanswered ask\n");
+           "over with its state, the dead given to a late player, a nearer player asked for, a paused owner's unanswered ask, another "
+           "lobby's player passed over, one stunned before its first sample alive, a missed word told again, a leaver's id\n");
     return 0;
 }
 
@@ -1393,6 +1456,19 @@ static int boss_check(void) {
     boss_sample(&a, z, 3, 50, 60, 0, "CeilingMove");
     k = asks_heard(&a, 4500, NULL, 0, NULL, 0, keys, to, 64);
     CHECK(asked(keys, to, k, z, b.id), "a move of its own unchanged 3 s in its owner's event: asked over to a game in none");
+
+    /* (one with no life of its own, as Twinrova's battle manager (-1 of 0), its owner paused: handed over as it is, its -1 not
+       taken for its death) */
+    const uint64_t tw = 0xb0550000000000d1ULL;
+    boss_here(&d, &tw, flags, 1, 0);
+    CHECK(obj_heard_entry(&d, 3000, NP_EV_OBJ_OWNER, tw, d.id, 0, NULL), "a boss with no life, Dara's");
+    boss_here(&c, &tw, flags, 1, 0);
+    boss_posed(buf, tw, 0, -1, 0), objs_send(&d, NP_EV_OBJ_SAMPLE, NP_VARIANT_CHILD, 0, buf, 1);
+    boss_here(&d, &tw, flags, 1, NP_PLAYER_PAUSED);
+    CHECK(obj_heard_entry(&d, 4000, NP_EV_OBJ_ASK, tw, c.id, 0, NULL), "its owner paused 2 s: asked over");
+    boss_answer(&d, tw, 0, -1, 0);
+    CHECK(obj_heard_entry(&c, 3000, NP_EV_OBJ_STATE, tw, -1, 1, &s) && s.life == -1 && obj_heard_entry(&c, 3000, NP_EV_OBJ_OWNER, tw, c.id, 1, NULL),
+          "and handed over, with no life still");
     printf("ok: a boss's links taken only from a game that has both (a chain cut short), a fresh part at once to its root's owner, a "
            "part asked over to it, the group moved whole at once (not a part the new owner's game has not), no nearer player for a "
            "boss, a hit that takes life kept, a stun's hand-over but not by a paused player, nor within 6 s of its owner's own hit "
