@@ -1,6 +1,8 @@
 /* A test client for the server, speaking the same protocol and encryption as the game (src/netplay_proto.h, netplay_crypto.h).
      test-client smoke [host] [port]                 two players, a wrong password, a pose relayed with its sender, save items
-                                                     kept (only what is new sent on, a quest's furthest step), a late joiner,
+                                                     kept (only what is new sent on, a quest's furthest step; a count never
+                                                     below 0, nothing of a refused frame, its giver gone the next to have asked),
+                                                     a late joiner,
                                                      ping, leave
      test-client objs [host] [port]                  the enemies' owners: the first to have one owns it, samples from its owner
                                                      alone, hits to the owner, its owner leaving hands it over, the dead given to
@@ -262,6 +264,68 @@ static size_t item(uint8_t *out, uint8_t kind, uint64_t name, uint32_t value) {
     return np_sv_size(kind);
 }
 
+/* a count two players spend at once, a refused frame, and who gives the save once its giver has gone */
+static int32_t count_heard(Client *c, uint32_t name) {   /* (the sum of a count in the next SAVE; other frames passed over) */
+    uint8_t t, *pl;
+    size_t n;
+    int32_t v;
+    do CHECK(recv_frame(c, 3000, &t, &pl, &n), "a count's sum");
+    while (t != NP_SAVE);
+    CHECK(n == 1 + np_sv_size(NP_SV_COUNT) && pl[1] == NP_SV_COUNT && !memcmp(pl + 2, &name, 4), "a count's sum alone");
+    memcpy(&v, pl + 6, 4);
+    return v;
+}
+static void save_rules(void) {
+    Client a, b, c, d;
+    uint8_t t, *pl, got[256], sv[32], one[16];
+    size_t n, gn, sn;
+    connect_to(&a), hello(&a, "Amber");
+    CHECK(join(&a, "save-rules", "a long secret", &n) == NP_JOINED, "Amber makes a lobby");
+    connect_to(&b), hello(&b, "Tyler");
+    CHECK(join(&b, "save-rules", "a long secret", &n) == NP_JOINED, "Tyler joins it");
+    connect_to(&c), hello(&c, "Cass");
+    CHECK(join(&c, "save-rules", "a long secret", &n) == NP_JOINED, "Cass joins it");
+
+    /* (Amber is to give the save; Cass asks for it, then Tyler; Amber leaves: Cass is next, though Tyler came before her) */
+    CHECK(save_ask(&a, got, sizeof got, &gn) == NP_SAVE_SEED, "Amber is to give the save");
+    send_frame(&c, NP_SAVE_ASK, NULL, 0);
+    const uint8_t stamp[4] = {5, 6, 7, 8};
+    send_frame(&c, NP_PING, stamp, 4);   /* (answered: her ask is in) */
+    while (recv_frame(&c, 3000, &t, &pl, &n) && t != NP_PONG) {}
+    send_frame(&b, NP_SAVE_ASK, NULL, 0), send_frame(&b, NP_PING, stamp, 4);
+    while (recv_frame(&b, 3000, &t, &pl, &n) && t != NP_PONG) {}
+    send_frame(&a, NP_LEAVE, NULL, 0);
+    int seeds = 0;
+    while (!seeds && recv_frame(&c, 1000, &t, &pl, &n)) seeds = t == NP_SAVE_STATE && pl[0] == NP_SAVE_SEED;
+    CHECK(seeds, "its giver gone, the first to have asked gives the save");
+
+    /* (30 to share, both spend them all at once: nothing left, and no debt the next find pays off) */
+    sn = item(sv, NP_SV_ADD, 0x8000, 30);
+    send_frame(&c, NP_SAVE, sv, sn), send_frame(&c, NP_SAVE_SEEDED, NULL, 0);
+    int all = 0;
+    while (!all && recv_frame(&b, 3000, &t, &pl, &n)) all = t == NP_SAVE_STATE && pl[0] == NP_SAVE_ALL;
+    CHECK(all, "Tyler gets it");
+    sn = item(sv, NP_SV_ADD, 0x8000, (uint32_t)-30);
+    send_frame(&b, NP_SAVE, sv, sn);
+    CHECK(count_heard(&b, 0x8000) == 0 && count_heard(&c, 0x8000) == 0, "30 spent: none left");
+    send_frame(&c, NP_SAVE, sv, sn);
+    CHECK(count_heard(&b, 0x8000) == 0 && count_heard(&c, 0x8000) == 0, "the same 30 spent by another: none, not 30 less");
+    sn = item(sv, NP_SV_ADD, 0x8000, 20);
+    send_frame(&b, NP_SAVE, sv, sn);
+    CHECK(count_heard(&b, 0x8000) == 20 && count_heard(&c, 0x8000) == 20, "20 found: 20");
+
+    /* (a flag, then an item of a kind there is none of, in one frame: refused, the flag too) */
+    sn = item(sv, NP_SV_FLAG, 0x77777777, 0), sv[sn++] = 99, sv[sn++] = 0;
+    send_frame(&b, NP_SAVE, sv, sn);
+    int refused = 0;
+    while (!refused && recv_frame(&b, 3000, &t, &pl, &n)) refused = t == NP_ERROR && pl[0] == NP_ERR_BAD;
+    CHECK(refused, "an item of no known kind: refused");
+    connect_to(&d), hello(&d, "Dara");
+    CHECK(join(&d, "save-rules", "a long secret", &n) == NP_JOINED, "another joins");
+    CHECK(save_ask(&d, got, sizeof got, &gn) == NP_SAVE_ALL && has_item(got, gn, one, item(one, NP_SV_COUNT, 0x8000, 20)) &&
+          !has_item(got, gn, one, item(one, NP_SV_FLAG, 0x77777777, 0)), "nothing of a refused frame is in the save");
+}
+
 static int smoke(void) {
     Client a, b, m, late;
     uint8_t t, *pl;
@@ -346,6 +410,7 @@ static int smoke(void) {
     CHECK(save_ask(&late, got, sizeof got, &gn) == NP_SAVE_ALL && has_item(got, gn, one, item(one, NP_SV_STEP, 0x22222222, 5)) &&
           has_item(got, gn, one, item(one, NP_SV_COUNT, 0x33333333, 7)) && has_item(got, gn, one, item(one, NP_SV_SET, 0x44444444, 9)) &&
           has_item(got, gn, one, item(one, NP_SV_KEY, 0x123456789abcULL, 0)), "the late joiner gets the save as it is now");
+    save_rules();
 
     const uint8_t stamp[4] = {1, 2, 3, 4};
     send_frame(&b, NP_PING, stamp, 4);
