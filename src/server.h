@@ -1508,7 +1508,11 @@ static int np_server_run(int port, const char *bind_to, volatile int *stop) {
         return 1;
     }
     const int on = 1, off = 0;
+#ifdef _WIN32
+    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&on, sizeof on);   /* (Windows' SO_REUSEADDR lets a second server listen on the same port, and get nobody) */
+#else
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof on);
+#endif
     setsockopt(ls, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof off);   /* (IPv4 too, as ::ffff:a.b.c.d) */
     struct sockaddr_in6 a;
     memset(&a, 0, sizeof a);
