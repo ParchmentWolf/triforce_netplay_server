@@ -45,6 +45,7 @@ typedef int Sock;
 #define WOULD_BLOCK() (errno == EAGAIN || errno == EWOULDBLOCK)
 #endif
 #include <stdarg.h>
+#include <stddef.h>
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,7 +75,7 @@ typedef struct {
     uint8_t pending_proof[32];
     uint32_t scene, audience;           /* (its scene, 0 none; the audience it was last told) */
     char map[NP_MAP_NAME + 1];          /* (its map's name, as its NP_SCENE said: NP_WHERE) */
-    uint8_t where_flags;                /* (and its NP_WHERE_*) */
+    uint8_t where_flags, where_said;    /* (and its NP_WHERE_*; whether it has said where it is yet: a map of "" is the title or a load) */
     uint8_t appear[NP_APPEAR_MAX];      /* (its look as it last sent it: given to whoever joins) */
     int save;                           /* (0 not asked; 1 waiting for the seeder; 2 seeding; 3 in the save) */
     uint8_t variant, status;            /* (its map's variant of the scene's place and its NP_PLAYER_*, as its enemies' HERE says) */
@@ -205,6 +206,10 @@ typedef struct {
     uint8_t seed_hash[32], seed_in_hash[32];
     char seed_name[NP_NAME + 1], seed_in_name[NP_NAME + 1];
     uint8_t seed_from;   /* (who sends it, 0 nobody) */
+    /* (its settings as its host last said them, the events whole: NP_EV_LOBBY_PLAY, NP_EV_LOBBY_TARGETS (the larger): given to who
+       joins, its host gone or not) */
+    uint8_t said[2][2 + sizeof(NpTargetsHead) + 255 * sizeof(NpTarget)];
+    size_t said_n[2];
 } Lobby;
 
 static Conn conns[MAX_CONNS];
@@ -1069,18 +1074,22 @@ static void enter(Conn *c, int l) {   /* (the proof good: in the lobby, its othe
     send_frame(c, NP_JOINED, buf, at, NULL, 0);
     send_frame(c, NP_RULES, &lobbies[l].rules, sizeof lobbies[l].rules, NULL, 0);
     if (lobbies[l].rules.type == NP_LOBBY_RANDOMIZER) seed_send(c, NP_SEED_HAVE, &lobbies[l], 0, NULL, 0);   /* (its seed, or none yet) */
+    for (int k = 0; k < 2; k++) {   /* (its settings: the server's word) */
+        const uint8_t from = NP_SERVER_ID;
+        if (lobbies[l].said_n[k]) send_frame(c, NP_EVENT, &from, 1, lobbies[l].said[k], lobbies[l].said_n[k]);
+    }
     to_lobby(l, c, NP_PEER_IN, me, sizeof me, NULL, 0);
     for (int i = 0; i < MAX_CONNS; i++)   /* (how everyone in the lobby looks) */
         if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].appear_n)
             send_frame(c, NP_APPEAR, &conns[i].id, 1, conns[i].appear, conns[i].appear_n);
     if (c->appear_n) to_lobby(l, c, NP_APPEAR, &c->id, 1, c->appear, c->appear_n);   /* (ours, sent before we were in) */
     for (int i = 0; i < MAX_CONNS; i++)   /* (where everyone in the lobby is, and where we are) */
-        if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].map[0]) {
+        if (&conns[i] != c && conns[i].state == 3 && conns[i].lobby == l && conns[i].where_said) {
             uint8_t w[NP_MAP_NAME + 1];
             where_of(&conns[i], w);
             send_frame(c, NP_WHERE, &conns[i].id, 1, w, sizeof w);
         }
-    if (c->map[0]) {
+    if (c->where_said) {
         uint8_t w[NP_MAP_NAME + 1];
         where_of(c, w);
         to_lobby(l, c, NP_WHERE, &c->id, 1, w, sizeof w);
@@ -1339,8 +1348,8 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
             char map[NP_MAP_NAME + 1] = "";
             if (n >= 4 + NP_MAP_NAME && !take_text(p + 4, NP_MAP_NAME, map, 1)) map[0] = 0;
             const uint8_t flags = n == 5 + NP_MAP_NAME ? p[4 + NP_MAP_NAME] & NP_WHERE_EVENT : 0;
-            if (strcmp(map, c->map) || flags != c->where_flags) {   /* (where it is, to the lobby: NP_WHERE) */
-                snprintf(c->map, sizeof c->map, "%s", map), c->where_flags = flags;
+            if (strcmp(map, c->map) || flags != c->where_flags || (n > 4 && !c->where_said)) {   /* (where it is, to the lobby: NP_WHERE; the title too, the first time) */
+                snprintf(c->map, sizeof c->map, "%s", map), c->where_flags = flags, c->where_said = 1;
                 uint8_t w[NP_MAP_NAME + 1];
                 where_of(c, w);
                 to_lobby(c->lobby, c, NP_WHERE, &c->id, 1, w, sizeof w);
@@ -1379,6 +1388,12 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
                 char name[NP_NAME + 1];
                 if (!take_text(p + 2, NP_NAME, name, 0)) return;
                 if (strcmp(name, c->name)) say("%s (%s) is now %s", c->name, c->addr, name), snprintf(c->name, sizeof c->name, "%s", name);
+            }
+            Lobby *L = &lobbies[c->lobby];
+            const int s = (p[0] | p[1] << 8) == NP_EV_LOBBY_PLAY ? 0 : (p[0] | p[1] << 8) == NP_EV_LOBBY_TARGETS ? 1 : -1;
+            if (s >= 0 && n <= sizeof L->said[s]) {   /* (its settings: kept for who joins later; given by the server, they name no host) */
+                memcpy(L->said[s], p, n), L->said_n[s] = n;
+                if (!s && n > 3) L->said[s][2 + offsetof(NpLobbyPlay, modes)] &= (uint8_t)~NP_PLAY_FROM_HOST;
             }
             to_lobby(c->lobby, c, NP_EVENT, &c->id, 1, p, n);
         }

@@ -50,7 +50,8 @@ After the keys, the client says `HELLO` (player name), then `JOIN` (lobby, proof
 - **`APPEAR`**: how the player looks (body type now; gear and colours to come), sent only when it changes and on
   joining. The server keeps each player's latest, relays it to the whole lobby whatever the map, and gives every one to
   a player who joins.
-- **`EVENT`**: things that happened, batched by the client at its tick, and relayed the same way.
+- **`EVENT`**: things that happened, batched by the client at its tick, and relayed the same way. The lobby's settings (its
+  scaling rows and named enemies) are events too; the server keeps them as last said and gives them to whoever joins.
 - **`SAVE`**: save-data chunks. The server merges each chunk into the lobby's copy using a rule chosen by the chunk's id,
   never by the client: OR for flags, maximum for counters, replace for the rest. The merged chunk goes to every player
   only when it changed. A player who joins late receives every chunk the lobby already has.
