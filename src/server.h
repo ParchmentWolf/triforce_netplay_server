@@ -169,7 +169,7 @@ typedef struct {
     uint8_t cand, ask_to;               /* (the nearer player waited on, and since; the hand-over asked, and when) */
     long long cand_since, ask_at;
     int32_t ask_hits;                   /* (the life the hits passed on since the ask took) */
-    int32_t hit_base, hit_sum;          /* (the life before this second's hits, and their sum) */
+    int32_t hit_base, hit_sum;          /* (the life before this second's hits, -1 not known; and their sum) */
     long long hit_at;
     int has_pose;
     NpObjPose pose;                     /* (its owner's last sample) */
@@ -604,8 +604,11 @@ static void finish_ask(int l, Obj *o, const NpObjPose *state, long long now) {
         return;
     }
     NpObjPose p = state ? *state : o->pose;
-    p.life = p.life > o->ask_hits ? p.life - o->ask_hits : 0;
-    if (o->hit_at && now - o->hit_at <= 1000 && p.life > o->hit_base - o->hit_sum) p.life = o->hit_base > o->hit_sum ? o->hit_base - o->hit_sum : 0;
+    if (p.life >= 0) {   /* (one with no life of its own (-1: Twinrova's battle manager) as it is: 0 would be its death) */
+        p.life = p.life > o->ask_hits ? p.life - o->ask_hits : 0;
+        if (o->hit_base >= 0 && o->hit_at && now - o->hit_at <= 1000 && p.life > o->hit_base - o->hit_sum)
+            p.life = o->hit_base > o->hit_sum ? o->hit_base - o->hit_sum : 0;
+    }
     if (keeps_finish(&lobbies[l], o, &p, to)) {
         o->pose = p, o->has_pose = 1;
         return;
@@ -731,7 +734,10 @@ static void on_obj_here(Conn *c, const NpObjs *h, const NpObj *e, long long now)
         marks[i] = here_seq;
         if (e[k].who & NP_OBJ_BOSS) o->boss = 1;
         if (o->owner == c->id && (e[k].who & (NP_OBJ_IN_FIGHT | NP_OBJ_TARGETING))) mark_fight(lb, o, now);
-        if (!(o->here & bit) && nt < OBJS_MOST) tell[nt++] = obj_entry(o, o->owner);
+        /* (its own, still listed at an older epoch a second on: its game missed the word (its queue holds 64 events), and nobody
+           runs it: told again) */
+        const int missed = o->owner == c->id && e[k].epoch != o->epoch && now - o->changed_at > 1000;
+        if ((!(o->here & bit) || missed) && nt < OBJS_MOST) tell[nt++] = obj_entry(o, o->owner);
         o->here |= bit;
     }
     for (uint32_t i = lb->objs_n; i-- > 0;)   /* (what it had and has no more) */
@@ -840,6 +846,9 @@ static void on_obj_remove(Conn *c, const NpObjs *h, const uint8_t *p, long long 
         if (&conns[j] != c && in_map(&conns[j], l, h->scene, h->variant)) objs_send(&conns[j], c->id, NP_EV_OBJ_REMOVE, h->scene, h->variant, out, no);
 }
 
+/* (a sum of hits: amounts come off the network, so none below 0 and it stops at the most it holds) */
+static int32_t hits_sum(int32_t sum, int32_t amount) { return amount <= 0 ? sum : amount > INT32_MAX - sum ? INT32_MAX : sum + amount; }
+
 static void on_obj_damage(Conn *c, const NpObjs *h, const uint8_t *p, long long now) {
     const int l = c->lobby;
     Lobby *lb = &lobbies[l];
@@ -860,9 +869,9 @@ static void on_obj_damage(Conn *c, const NpObjs *h, const uint8_t *p, long long 
             continue;
         }
         objs_send(own, c->id, NP_EV_OBJ_DAMAGE, h->scene, h->variant, p + k * es, 1);
-        if (o->ask_to) o->ask_hits += hit.amount;
-        if (!o->hit_at || now - o->hit_at > 1000) o->hit_base = o->has_pose ? o->pose.life : 0, o->hit_sum = 0;
-        o->hit_sum += hit.amount, o->hit_at = now;
+        if (o->ask_to) o->ask_hits = hits_sum(o->ask_hits, hit.amount);
+        if (!o->hit_at || now - o->hit_at > 1000) o->hit_base = o->has_pose ? o->pose.life : -1, o->hit_sum = 0;
+        o->hit_sum = hits_sum(o->hit_sum, hit.amount), o->hit_at = now;
         mark_fight(lb, o, now);
         if (o->kind == 1) continue;   /* (a made one is its maker's for good: never asked over) */
         Obj *r = obj_root(lb, o), *t = r ? r : o;
@@ -969,7 +978,7 @@ static void run_objects(long long now) {
             float bd = 0;
             for (int j = 0; theirs >= 0 && j < MAX_CONNS; j++) {
                 const Conn *c = &conns[j];
-                if (c == own || !fit(c, o, now, 0) || busy(c)) continue;
+                if (c == own || c->lobby != l || !fit(c, o, now, 0) || busy(c)) continue;   /* (of this lobby: fit asks of its own) */
                 const float mine = obj_dist(c, o, now);
                 if (mine < 0 || mine > 30 || mine + 10 > theirs || !(theirs > 40 || mine <= 20)) continue;
                 if (!best || mine < bd) best = c->id, bd = mine;
@@ -1010,6 +1019,9 @@ static void leave(Conn *c) {
     const int l = c->lobby;
     const int seeding = c->save == 2;
     objs_left(c, now_ms());
+    /* (its id is free: who has it next saw no enemy die here, and handed none over) */
+    for (uint32_t i = 0; i < lobbies[l].dead_n; i++) lobbies[l].dead[i].witness &= ~(1u << c->id);
+    for (uint32_t i = 0; i < lobbies[l].objs_n; i++) lobbies[l].objs[i].gave_up[c->id] = 0;
     c->state = 2, c->audience = 0, c->save = 0;
     dead_forget(l);
     if (lobbies[l].seed_from == c->id) {   /* (gone while sending the lobby's seed: what it sent goes, the next may send theirs) */
