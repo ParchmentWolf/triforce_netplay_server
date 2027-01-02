@@ -125,6 +125,12 @@ static void go_silent(Client *c) {   /* (no more of them: as when its PC sleeps,
     for (int i = 0; i < 16; i++)
         if (alive[i] == c) alive[i] = NULL;
 }
+/* a test's player as it ends: its connection closed and no more pings, as the list above must never hold a Client whose function
+   has returned */
+static void hang_up(Client *c) {
+    go_silent(c);
+    sock_close(c->fd);
+}
 static void keep_alive(void) {
     static long long next;
     if (now_ms() < next) return;
@@ -325,6 +331,7 @@ static void late_joiner(void) {
     }
     CHECK(got_play && got_named, "given the settings of a host who has left");
     CHECK(got_where, "and told who is at the title");
+    hang_up(&a), hang_up(&b), hang_up(&c);
 }
 
 /* a save item put in a buffer (NP_SV_*: its name, and a step, a change, a count or a value): its size */
@@ -400,6 +407,7 @@ static void save_rules(void) {
     CHECK(join(&d, "save-rules", "a long secret", &n) == NP_JOINED, "another joins");
     CHECK(save_ask(&d, got, sizeof got, &gn) == NP_SAVE_ALL && has_item(got, gn, one, item(one, NP_SV_COUNT, 0x8000, 20)) &&
           !has_item(got, gn, one, item(one, NP_SV_FLAG, 0x77777777, 0)), "nothing of a refused frame is in the save");
+    hang_up(&a), hang_up(&b), hang_up(&c), hang_up(&d);
 }
 
 static int smoke(void) {
@@ -514,6 +522,7 @@ static int smoke(void) {
     for (int k = 0; k < 4 && !out; k++) out = recv_frame(&a, 1000, &t, &pl, &n) && t == NP_PEER_OUT && pl[0] == 2;
     CHECK(out, "the others told Tyler left");
     late_joiner();
+    hang_up(&a), hang_up(&b), hang_up(&m), hang_up(&late);
     printf("ok: key exchange, join with a proof, a wrong password, scenes and audiences, motion relay by scene, appearances kept and "
            "relayed, save items kept, late join, ping, a tampered frame, leave\n");
     return 0;
@@ -916,6 +925,7 @@ static int objs_check(void) {
     scene(&next, "HyruleField");
     objs_send(&next, NP_EV_OBJ_HERE, NP_VARIANT_CHILD, 0, list, 1);
     CHECK(obj_heard_of(&next, 3000, NP_EV_OBJ_REMOVE, e4, &from, &e, NULL) && e.who == NP_REMOVE_DEAD, "what died before they came: dead for them too");
+    hang_up(&a), hang_up(&b), hang_up(&l), hang_up(&x), hang_up(&y), hang_up(&z), hang_up(&next);
     printf("ok: enemies owned by the first to have them, samples from the owner alone, hits to the owner, its owner leaving hands it "
            "over with its state, the dead given to a late player, a nearer player asked for, a paused owner's unanswered ask, another "
            "lobby's player passed over, one stunned before its first sample alive, a missed word told again, a leaver's id\n");
@@ -994,6 +1004,7 @@ static int made_check(void) {
         CHECK(gone_b == 2 && gone_l == 2, "its maker gone from the map, its set is gone for everyone");
     }
     CHECK(!obj_heard(&b, 800, NP_EV_OBJ_STATE, &from, &e, &s, &count), "and not handed over to anyone");
+    hang_up(&a), hang_up(&b), hang_up(&l);
     printf("ok: a player's set owned by its maker for good, told to everyone in its map and a late player once, its samples relayed, "
            "hits to its maker with no hand-over, another's not listed for it, gone for everyone when its maker leaves\n");
     return 0;
@@ -1079,6 +1090,7 @@ static int seed_check(void) {
     CHECK(join(&v, "plain", "a long secret", &n) == NP_JOINED && joined_rules.type == NP_LOBBY_VANILLA, "a vanilla lobby");
     seed_put(&v, other, sizeof other, other_hash, "Other");
     CHECK(!seed_heard(&v, 400, NP_SEED_HAVE, &h, &got), "a vanilla lobby has no seed and takes none");
+    hang_up(&a), hang_up(&b), hang_up(&late), hang_up(&v);
     printf("ok: a randomizer lobby's seed is its first whole seed's (its hash checked), told to all and to whoever joins, fetched a "
            "part at a time byte for byte; a second seed refused; a vanilla lobby has none\n");
     return 0;
@@ -1609,6 +1621,7 @@ static int boss_check(void) {
     boss_answer(&d, tw, 0, -1, 0);
     CHECK(obj_heard_entry(&c, 3000, NP_EV_OBJ_STATE, tw, -1, 1, &s) && s.life == -1 && obj_heard_entry(&c, 3000, NP_EV_OBJ_OWNER, tw, c.id, 1, NULL),
           "and handed over, with no life still");
+    hang_up(&a), hang_up(&b), hang_up(&c), hang_up(&d);
     printf("ok: a boss's links taken only from a game that has both (a chain cut short), a fresh part at once to its root's owner, a "
            "part asked over to it, the group moved whole at once (not a part the new owner's game has not), no nearer player for a "
            "boss, a hit that takes life kept, a stun's hand-over but not by a paused player, nor within 6 s of its owner's own hit "
@@ -1674,6 +1687,8 @@ static int lines_check(void) {
     const uint8_t stamp[4] = {1, 2, 3, 4};
     send_frame(&a, NP_PING, stamp, 4);
     CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_PONG && !memcmp(pl, stamp, 4), "one who pings stays");
+    hang_up(&a), hang_up(&s), hang_up(&f), hang_up(&r);
+    for (int k = 0; k < 3; k++) hang_up(&mover[k]);
     printf("ok: a player not heard for 30 s gone for the others and one who pings not, one who reads nothing for 20 s kept and told what "
            "matters after it, one closed for sending too fast told why\n");
     return 0;
