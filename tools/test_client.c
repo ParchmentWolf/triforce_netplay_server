@@ -287,6 +287,46 @@ static uint32_t audience(Client *c) {   /* (the next frame must be NP_AUDIENCE) 
     return (uint32_t)(pl[0] | pl[1] << 8 | pl[2] << 16 | (uint32_t)pl[3] << 24);
 }
 
+/* who joins after the host has left: told the lobby's settings as it last said them, by the server, and where everyone is, one at
+   the title too */
+static void late_joiner(void) {
+    Client a, b, c;
+    uint8_t t, *pl;
+    size_t n;
+    connect_to(&a), hello(&a, "Amber");
+    CHECK(join(&a, "late", "a long secret", &n) == NP_JOINED, "Amber makes a lobby");
+    connect_to(&b), hello(&b, "Tyler");
+    CHECK(join(&b, "late", "a long secret", &n) == NP_JOINED, "Tyler joins it");
+    uint8_t title[5 + NP_MAP_NAME] = {0}, play[2 + sizeof(NpLobbyPlay)] = {0}, named[2 + sizeof(NpTargetsHead) + sizeof(NpTarget)] = {0};
+    send_frame(&b, NP_SCENE, title, sizeof title);   /* (at the title: no scene, no map's name) */
+    int heard = 0;
+    while (!heard && recv_frame(&a, 1000, &t, &pl, &n)) heard = t == NP_WHERE && pl[0] == b.id && n == 2 + NP_MAP_NAME && !pl[1];
+    CHECK(heard, "one at the title: the others told so");
+    NpLobbyPlay lp;
+    memset(&lp, 0, sizeof lp);
+    lp.version = 5, lp.modes = NP_PLAY_FROM_HOST, lp.scaling[0] = 20;
+    play[0] = NP_EV_LOBBY_PLAY, memcpy(play + 2, &lp, sizeof lp);
+    send_frame(&a, NP_EVENT, play, sizeof play);
+    named[0] = NP_EV_LOBBY_TARGETS, named[2] = 2, named[4] = 1, named[2 + sizeof(NpTargetsHead)] = 70;
+    send_frame(&a, NP_EVENT, named, sizeof named);
+    for (heard = 0; heard < 2 && recv_frame(&b, 3000, &t, &pl, &n);) heard += t == NP_EVENT && pl[0] == a.id;
+    CHECK(heard == 2, "the host's settings relayed");
+    send_frame(&a, NP_LEAVE, NULL, 0);
+    for (heard = 0; !heard && recv_frame(&b, 3000, &t, &pl, &n);) heard = t == NP_PEER_OUT;
+    CHECK(heard, "the host leaves");
+    connect_to(&c), hello(&c, "Late");
+    CHECK(join(&c, "late", "a long secret", &n) == NP_JOINED, "another joins");
+    int got_play = 0, got_named = 0, got_where = 0;
+    while (recv_frame(&c, 500, &t, &pl, &n)) {
+        lp.modes = 0, memcpy(play + 2, &lp, sizeof lp);   /* (as the host said them, but naming no host) */
+        got_play |= t == NP_EVENT && pl[0] == NP_SERVER_ID && n == 1 + sizeof play && !memcmp(pl + 1, play, sizeof play);
+        got_named |= t == NP_EVENT && pl[0] == NP_SERVER_ID && n == 1 + sizeof named && !memcmp(pl + 1, named, sizeof named);
+        got_where |= t == NP_WHERE && pl[0] == b.id && !pl[1];
+    }
+    CHECK(got_play && got_named, "given the settings of a host who has left");
+    CHECK(got_where, "and told who is at the title");
+}
+
 /* a save item put in a buffer (NP_SV_*: its name, and a step, a change, a count or a value): its size */
 static size_t item(uint8_t *out, uint8_t kind, uint64_t name, uint32_t value) {
     out[0] = kind;
@@ -473,6 +513,7 @@ static int smoke(void) {
     int out = 0;
     for (int k = 0; k < 4 && !out; k++) out = recv_frame(&a, 1000, &t, &pl, &n) && t == NP_PEER_OUT && pl[0] == 2;
     CHECK(out, "the others told Tyler left");
+    late_joiner();
     printf("ok: key exchange, join with a proof, a wrong password, scenes and audiences, motion relay by scene, appearances kept and "
            "relayed, save items kept, late join, ping, a tampered frame, leave\n");
     return 0;
