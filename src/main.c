@@ -3,6 +3,23 @@
    Usage: triforce-coop-server [--port N] [--bind ADDR] [--max-lobbies N] */
 #include "server.h"
 
+#ifdef _WIN32
+/* (QuickEdit off while it runs: a click in a classic console window starts a selection, which holds the log's next line, and every
+   lobby with it, until it ends. Back as it was at the end, Ctrl+C too: the window may be a shell's) */
+static DWORD console_was;
+static BOOL WINAPI console_back(DWORD why) {
+    (void)why;
+    if (console_was) SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), console_was | ENABLE_EXTENDED_FLAGS);
+    return FALSE;   /* (and it ends as it would) */
+}
+static void console_no_select(void) {
+    const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!GetConsoleMode(in, &console_was)) return;
+    SetConsoleCtrlHandler(console_back, TRUE);
+    SetConsoleMode(in, (console_was & ~(DWORD)ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
+}
+#endif
+
 int main(int argc, char **argv) {
     int port = NP_DEFAULT_PORT;
     const char *bind_to = NULL;
@@ -19,5 +36,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "a port 1-65535 and 1-4096 lobbies, please\n");
         return 2;
     }
+#ifdef _WIN32
+    console_no_select();
+    const int r = np_server_run(port, bind_to, NULL);
+    console_back(0);
+    return r;
+#else
     return np_server_run(port, bind_to, NULL);
+#endif
 }
