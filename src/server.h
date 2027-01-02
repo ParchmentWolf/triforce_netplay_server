@@ -83,6 +83,7 @@ typedef struct {
     uint8_t where_flags;                /* (and its NP_WHERE_*) */
     uint8_t appear[NP_APPEAR_MAX];      /* (its look as it last sent it: given to whoever joins) */
     int save;                           /* (0 not asked; 1 waiting for the seeder; 2 seeding; 3 in the save) */
+    uint32_t asked;                     /* (when it asked for it, counted: of those waiting, the first to have asked seeds next) */
     uint8_t variant, status;            /* (its map's variant of the scene's place and its NP_PLAYER_*, as its enemies' HERE says) */
     long long paused_at, dead_at, event_at;   /* (since when it is paused, dead, in an event (a cutscene): 0 not) */
     float pos[3];                       /* (where its Link is, as its last motion said, and when: the enemies' nearest player) */
@@ -137,16 +138,22 @@ static int set_grow(Set *s) {
 enum { SET_ONCE, SET_MAX, SET_ADD, SET_LAST };
 static int set_put(Set *s, uint64_t key, uint32_t v, int how, uint32_t *now) {
     if (!key) return 0;
-    if ((s->n + 1) * 2 > s->cap && (s->n >= NP_SAVE_MAX || !set_grow(s))) return -1;
+    if ((s->n + 1) * 2 > s->cap && s->n < NP_SAVE_MAX && !set_grow(s)) return -1;
     for (uint32_t i = (uint32_t)mix(key) & (s->cap - 1);; i = (i + 1) & (s->cap - 1)) {
         if (!s->k[i]) {
+            if (s->n >= NP_SAVE_MAX) return -1;   /* (full: no new one, but those it has still change) */
+            if (how == SET_ADD && (int32_t)v < 0) v = 0;
             s->k[i] = key, s->v[i] = v, s->n++, *now = v;
             return 1;
         }
         if (s->k[i] != key) continue;
         const uint32_t was = s->v[i];
+        if (how == SET_ADD) {   /* (never below 0: two players who spend the same last ones leave no debt. Told even when it stays at 0: who spent them counts it lower) */
+            const int64_t sum = (int64_t)(int32_t)was + (int32_t)v;
+            *now = s->v[i] = (uint32_t)(sum < 0 ? 0 : sum > INT32_MAX ? INT32_MAX : sum);
+            return v != 0;
+        }
         if (how == SET_MAX && v > was) s->v[i] = v;
-        else if (how == SET_ADD) s->v[i] = (uint32_t)((int32_t)was + (int32_t)v);
         else if (how == SET_LAST) s->v[i] = v;
         *now = s->v[i];
         return s->v[i] != was;
@@ -1031,13 +1038,14 @@ static void leave(Conn *c) {
     if (seeding) {   /* (gone before the lobby's save was whole: it starts again, from the next to have asked) */
         for (int k = 0; k < 6; k++) free(lobbies[l].save[k].k), free(lobbies[l].save[k].v);
         memset(lobbies[l].save, 0, sizeof lobbies[l].save);
+        Conn *next = NULL;
         for (int i = 0; i < MAX_CONNS; i++)
-            if (conns[i].state == 3 && conns[i].lobby == l && conns[i].save == 1) {
-                const uint8_t st = NP_SAVE_SEED;
-                conns[i].save = 2, send_frame(&conns[i], NP_SAVE_STATE, &st, 1, NULL, 0);
-                say("%s seeds lobby '%s' instead", conns[i].name, lobbies[l].name);
-                break;
-            }
+            if (conns[i].state == 3 && conns[i].lobby == l && conns[i].save == 1 && (!next || (int32_t)(conns[i].asked - next->asked) < 0)) next = &conns[i];
+        if (next) {
+            const uint8_t st = NP_SAVE_SEED;
+            next->save = 2, send_frame(next, NP_SAVE_STATE, &st, 1, NULL, 0);
+            say("%s seeds lobby '%s' instead", next->name, lobbies[l].name);
+        }
     }
     to_lobby(l, c, NP_PEER_OUT, &c->id, 1, NULL, 0);
     audiences(l);
@@ -1243,7 +1251,9 @@ static void save_dump(Conn *c, int l) {
 /* SAVE_ASK: the lobby's save, or the player seeds it, or waits for its seeder */
 static void save_ask(Conn *c) {
     const int l = c->lobby;
+    static uint32_t asks;
     if (c->save) return;
+    c->asked = ++asks;
     if (lobbies[l].seeded) {
         save_dump(c, l);
         return;
@@ -1277,6 +1287,13 @@ static void save_items(Conn *c, const uint8_t *p, size_t n) {
         return;
     }
     if (c->save < 2) return;   /* (before the lobby's save reached it: nothing of its own counts yet) */
+    for (size_t at = 0, sz; at < n; at += sz) {   /* (all of them looked at first: a frame refused changes nothing) */
+        sz = np_sv_size(p[at]);
+        if (!sz || p[at] == NP_SV_COUNT || at + sz > n) {
+            send_error(c, NP_ERR_BAD, "a save item of no known kind or a wrong size");
+            return;
+        }
+    }
     Lobby *L = &lobbies[c->lobby];
     uint8_t news[1 + NP_SAVE_BATCH], sums[1 + NP_SAVE_BATCH];
     size_t nn = 1, sn = 1;
@@ -1284,10 +1301,6 @@ static void save_items(Conn *c, const uint8_t *p, size_t n) {
     for (size_t at = 0; at < n;) {
         const uint8_t kind = p[at];
         const size_t sz = np_sv_size(kind);
-        if (!sz || kind == NP_SV_COUNT || at + sz > n) {
-            send_error(c, NP_ERR_BAD, "a save item of no known kind or a wrong size");
-            return;
-        }
         uint64_t key = 0;
         uint32_t v = 0, now = 0;
         if (kind == NP_SV_KEY) memcpy(&key, p + at + 1, 8);
