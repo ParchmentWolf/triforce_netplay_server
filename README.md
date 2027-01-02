@@ -61,7 +61,9 @@ After the keys, the client says `HELLO` (player name), then `JOIN` (lobby, proof
   is the lobby's.
 
 The server checks the size and order of every frame, stamps the sender on everything it relays, and closes connections
-that send faster than 64 KB/s (with a 192 KB burst) or fall 256 KB behind.
+that send faster than 64 KB/s (with a 192 KB burst), fall 256 KB behind, or say nothing for 30 seconds (the game pings
+every 2). A player more than 16 KB behind is sent no motions or enemy samples until they catch up: each one replaces the
+last, so a line that stalls for a few seconds keeps its queue for what matters.
 
 ## Not yet
 
@@ -84,6 +86,7 @@ server running on port 27620:
 ./build/test-client made                      # a player's own set of a dungeon's enemies (made ones): its maker's, gone with it
 ./build/test-client seed                      # a randomizer lobby's seed: kept, told, fetched in parts, a second refused
 ./build/test-client boss                      # the bosses' owners (NP_OBJ_BOSS, GROUP), about 40 s
+./build/test-client lines                     # lines that go bad: a dead one, one that stalls, a last word; about 35 s
 ./build/test-client peer LOBBY PASSWORD MAP 60    # a stand-in second player in MAP (the game logs its map's name)
 ```
 

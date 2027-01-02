@@ -12,7 +12,8 @@
    rules (CREATE's) go to each who joins. The enemies of each map (NP_EV_OBJ_*): one owner each, picked here, whose samples and
    removals go to the map's others and to whom the hits on copies go; the dead kept for whoever comes in; a boss's parts with
    their boss (GROUP), under the bosses' own rules (below). Every frame is checked for its size and its state; a connection
-   over its byte rate is closed.
+   over its byte rate is closed, and one not heard for IDLE_MS (its line is dead). One that is behind misses motions and
+   samples alone (OUT_BEHIND).
 
    The whole server is this header, included once: by src/main.c (the server on its own: its usage there) and by Triforce
    (host/netplay_host.c, a Host button's server inside the game; the same file there as host/netplay_server.h).
@@ -27,6 +28,7 @@ typedef SOCKET Sock;
 #define BAD_SOCK INVALID_SOCKET
 #define poll WSAPoll
 #define sock_close closesocket
+#define SHUT_SEND SD_SEND
 #define WOULD_BLOCK() (WSAGetLastError() == WSAEWOULDBLOCK)
 #else
 #include <arpa/inet.h>
@@ -42,6 +44,7 @@ typedef SOCKET Sock;
 typedef int Sock;
 #define BAD_SOCK (-1)
 #define sock_close close
+#define SHUT_SEND SHUT_WR
 #define WOULD_BLOCK() (errno == EAGAIN || errno == EWOULDBLOCK)
 #endif
 #include <stdarg.h>
@@ -55,9 +58,12 @@ typedef int Sock;
 
 #define MAX_CONNS 256
 #define OUT_CAP (256u << 10)           /* a client this far behind is dropped */
+#define OUT_BEHIND (16u << 10)         /* one this far behind is sent no motions nor samples: the next ones replace them */
 #define RATE_BYTES 64000.0             /* a second, steady */
 #define RATE_BURST 192000.0
 #define HELLO_MS 10000                 /* to say HELLO and JOIN after connecting */
+#define IDLE_MS 30000                  /* not a byte heard for this long: its line is dead (a game pings every 2 s) */
+#define GOODBYE_MS 1000                /* its last word sent: this long for it to hear that and close */
 
 typedef struct {
     Sock fd;
@@ -86,8 +92,9 @@ typedef struct {
     uint8_t *out;
     size_t out_n;
     double tokens;
-    long long since_ms, rate_ms;
-    int closing;                        /* close once the output is sent */
+    long long since_ms, rate_ms, heard_ms;   /* (heard_ms: when its last bytes came) */
+    int closing;                        /* 1 close once the output is sent and heard (goodbye), 2 now */
+    long long bye_at;                   /* (when all was sent and our side closed, 0 not yet) */
 } Conn;
 
 /* NP_WHERE's body: a player's map (NUL-padded) and its NP_WHERE_* */
@@ -280,7 +287,7 @@ static void send_frame(Conn *c, uint8_t type, const void *a, size_t an, const vo
 
 static void send_error(Conn *c, uint8_t code, const char *text) {
     send_frame(c, NP_ERROR, &code, 1, text, strlen(text));
-    c->closing = 1;
+    if (!c->closing) c->closing = 1;
     say("%s (%s): %s", c->name[0] ? c->name : "?", c->addr, text);
 }
 
@@ -791,7 +798,8 @@ static void on_obj_pose(Conn *c, unsigned kind, const NpObjs *h, const uint8_t *
         memcpy(out + no * es, p + k * es, es), no++;
     }
     for (int j = 0; no && j < MAX_CONNS; j++)
-        if (&conns[j] != c && in_map(&conns[j], l, h->scene, h->variant)) objs_send(&conns[j], c->id, kind, h->scene, h->variant, out, no);
+        if (&conns[j] != c && in_map(&conns[j], l, h->scene, h->variant) && conns[j].out_n < OUT_BEHIND)
+            objs_send(&conns[j], c->id, kind, h->scene, h->variant, out, no);
 }
 
 static void on_obj_remove(Conn *c, const NpObjs *h, const uint8_t *p, long long now) {
@@ -1021,6 +1029,7 @@ static void leave(Conn *c) {
     }
     to_lobby(l, c, NP_PEER_OUT, &c->id, 1, NULL, 0);
     audiences(l);
+    c->since_ms = now_ms();   /* (HELLO_MS again to join another) */
     say("%s left lobby '%s' (%d left)", c->name, lobbies[l].name, lobby_count(l));
     if (!lobby_count(l)) {
         say("lobby '%s' closed", lobbies[l].name);
@@ -1357,7 +1366,7 @@ static void on_frame(Conn *c, uint8_t type, const uint8_t *p, size_t n) {
             NpMotion mo;
             memcpy(&mo, p, sizeof mo), memcpy(c->pos, mo.pos, sizeof c->pos), c->pos_at = now_ms();   /* (where its Link is: the enemies' nearest) */
             for (int i = 0; c->scene && i < MAX_CONNS; i++)
-                if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene)
+                if (conns[i].state == 3 && conns[i].lobby == c->lobby && &conns[i] != c && conns[i].scene == c->scene && conns[i].out_n < OUT_BEHIND)
                     send_frame(&conns[i], NP_MOTION, &c->id, 1, p, n);
         }
         return;
@@ -1405,6 +1414,7 @@ static void on_readable(Conn *c) {
         }
         /* (the rate: bytes a second, with a burst) */
         const long long t = now_ms();
+        c->heard_ms = t;
         c->tokens += (t - c->rate_ms) * (RATE_BYTES / 1000.0), c->rate_ms = t;
         if (c->tokens > RATE_BURST) c->tokens = RATE_BURST;
         c->tokens -= (double)r;
@@ -1460,6 +1470,22 @@ static void on_writable(Conn *c) {
     }
 }
 
+/* a closing one's end: all sent, our side is closed first, and what it still says is read and passed over until it closes too
+   (GOODBYE_MS at most). A socket closed with its words unread is a reset, and Windows then drops what it had not read yet: the
+   reason we gave it */
+static void goodbye(Conn *c, int readable, long long now) {
+    if (c->closing != 1) return;
+    if (!c->out_n && !c->bye_at) c->bye_at = now, shutdown(c->fd, SHUT_SEND);
+    char junk[4096];
+    for (int k = 0; k < 16 && readable; k++) {   /* (64 KB a turn at most: the others wait for theirs) */
+        const long r = (long)recv(c->fd, junk, sizeof junk, 0);
+        if (r > 0) continue;
+        if (!r || !WOULD_BLOCK()) c->closing = 2;
+        break;
+    }
+    if (c->bye_at && now - c->bye_at > GOODBYE_MS) c->closing = 2;
+}
+
 static void accept_all(Sock ls) {
     for (;;) {
         struct sockaddr_storage a;
@@ -1481,7 +1507,7 @@ static void accept_all(Sock ls) {
         }
         const int on = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on);
-        c->fd = s, c->state = 1, c->since_ms = c->rate_ms = now_ms(), c->tokens = RATE_BURST;
+        c->fd = s, c->state = 1, c->since_ms = c->rate_ms = c->heard_ms = now_ms(), c->tokens = RATE_BURST;
         char host[INET6_ADDRSTRLEN] = "?";
         if (a.ss_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)&a)->sin_addr, host, sizeof host);
         else if (a.ss_family == AF_INET6) inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&a)->sin6_addr, host, sizeof host);
@@ -1548,16 +1574,24 @@ static int np_server_run(int port, const char *bind_to, volatile int *stop) {
                 continue;
             }
             Conn *c = &conns[who[k]];
-            if (fds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) c->closing = 2;
-            if (!c->closing && (fds[k].revents & POLLIN)) on_readable(c);
+            const int readable = (fds[k].revents & (POLLIN | POLLERR | POLLHUP)) != 0;   /* (one that hung up too: its last words are read, recv says when it is gone) */
+            if (fds[k].revents & POLLNVAL) c->closing = 2;
+            if (!c->closing && readable) on_readable(c);
             if (c->out_n && (fds[k].revents & POLLOUT || c->closing == 1)) on_writable(c);
+            goodbye(c, readable, t);
         }
         for (int i = 0; i < MAX_CONNS; i++) {
             Conn *c = &conns[i];
             if (!c->state) continue;
             if (c->state < 3 && t - c->since_ms > HELLO_MS && !c->closing) send_error(c, NP_ERR_ORDER, "too slow to join a lobby");
+            if (t - c->heard_ms > IDLE_MS && c->closing != 2) {
+                say("%s (%s): not heard for %d s, its line is dead", c->name[0] ? c->name : "?", c->addr, IDLE_MS / 1000);
+                c->closing = 2;
+            }
             if (c->out_n) on_writable(c);
-            if (c->closing == 2 || (c->closing == 1 && !c->out_n)) {
+            if (c->closing) leave(c);   /* (out of its lobby at once, its last word heard or not) */
+            goodbye(c, 0, t);
+            if (c->closing == 2) {
                 if (c->name[0]) say("%s (%s) disconnected", c->name, c->addr);
                 conn_close(c);
             }
@@ -1570,13 +1604,15 @@ static int np_server_run(int port, const char *bind_to, volatile int *stop) {
     for (const long long until = now_ms() + 1000; now_ms() < until;) {
         int n = 0, who[MAX_CONNS];
         for (int i = 0; i < MAX_CONNS; i++)
-            if (conns[i].state && conns[i].out_n && conns[i].closing != 2)
-                fds[n].fd = conns[i].fd, fds[n].events = POLLOUT, fds[n].revents = 0, who[n++] = i;
+            if (conns[i].state && conns[i].closing != 2)
+                fds[n].fd = conns[i].fd, fds[n].events = POLLIN | (conns[i].out_n ? POLLOUT : 0), fds[n].revents = 0, who[n++] = i;
         if (!n) break;
         if (poll(fds, (unsigned)n, 50) < 0) break;
         for (int k = 0; k < n; k++) {
-            if (fds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) conns[who[k]].closing = 2;
-            else if (fds[k].revents & POLLOUT) on_writable(&conns[who[k]]);
+            Conn *c = &conns[who[k]];
+            if (fds[k].revents & POLLNVAL) c->closing = 2;
+            if (c->out_n && fds[k].revents & (POLLOUT | POLLERR | POLLHUP)) on_writable(c);
+            goodbye(c, (fds[k].revents & (POLLIN | POLLERR | POLLHUP)) != 0, now_ms());
         }
     }
     for (int i = 0; i < MAX_CONNS; i++)

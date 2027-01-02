@@ -17,6 +17,10 @@
                                                      it plays a cut or wait of its own: Gohma's intro and ceiling), the 60 s
                                                      fight a part's hit marks for its group, a root linked under another taking
                                                      its parts along
+     test-client lines [host] [port]                 lines that go bad (about 35 s): a player not heard for 30 s is gone for the
+                                                     others, and who pings is not; one who reads nothing for 20 s while three
+                                                     others move stays, and hears what matters after it; one closed for sending
+                                                     too fast is told why though it was still sending
      test-client seed [host] [port]                  a randomizer lobby's seed: none at first, the first whole one kept (its hash
                                                      checked) and told to all, a second refused, a late joiner fetching it a part
                                                      at a time; a vanilla lobby has none
@@ -56,6 +60,7 @@ typedef SOCKET Sock;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -107,11 +112,32 @@ static void send_frame(Client *c, uint8_t type, const void *p, size_t n) {
     send_raw(c, buf, np_seal(&c->ses.tx, buf, type, p, n, NULL, 0));
 }
 
+/* a ping every 2 s from every client here, whichever is being read, as the game's (the server takes one it does not hear for
+   30 s for gone); their PONGs, known by this stamp, are passed over in recv_frame */
+static const uint8_t alive_stamp[4] = {0xff, 'a', 'l', 'v'};
+static Client *alive[16];
+static void go_silent(Client *c) {   /* (no more of them: as when its PC sleeps, its connection still open) */
+    for (int i = 0; i < 16; i++)
+        if (alive[i] == c) alive[i] = NULL;
+}
+static void keep_alive(void) {
+    static long long next;
+    if (now_ms() < next) return;
+    next = now_ms() + 2000;
+    for (int i = 0; i < 16; i++) {
+        if (!alive[i]) continue;
+        uint8_t buf[2 + NP_SEALED_MAX];
+        const int n = (int)np_seal(&alive[i]->ses.tx, buf, NP_PING, alive_stamp, sizeof alive_stamp, NULL, 0);
+        if ((int)send(alive[i]->fd, (const char *)buf, n, 0) != n) alive[i] = NULL;   /* (closed: whoever reads it finds out) */
+    }
+}
+
 /* the next frame within ms: 1 and its type and payload (in c->in, good until the next call); 0 none in time */
 static uint8_t frame_buf[NP_MAX_PAYLOAD];
 static int recv_frame(Client *c, int ms, uint8_t *type, uint8_t **payload, size_t *size) {
     const long long until = now_ms() + ms;
     for (;;) {
+        keep_alive();
         if (c->in_n >= 2) {
             const size_t n = c->in[0] | (size_t)c->in[1] << 8;
             CHECK(n <= NP_SEALED_MAX, "a frame too large");
@@ -121,6 +147,7 @@ static int recv_frame(Client *c, int ms, uint8_t *type, uint8_t **payload, size_
                 memcpy(frame_buf, pl, *size);
                 memmove(c->in, c->in + 2 + n, c->in_n - 2 - n);
                 c->in_n -= 2 + n;
+                if (*type == NP_PONG && *size == sizeof alive_stamp && !memcmp(frame_buf, alive_stamp, sizeof alive_stamp)) continue;
                 *payload = frame_buf;
                 return 1;
             }
@@ -136,6 +163,7 @@ static int recv_frame(Client *c, int ms, uint8_t *type, uint8_t **payload, size_
 }
 
 static void connect_to(Client *c) {
+    go_silent(c);
     memset(c, 0, sizeof *c);
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof hints);
@@ -159,6 +187,11 @@ static void connect_to(Client *c) {
     CHECK(reply[2] == NP_KEY && reply[0] == 32, "the server's key frame");
     CHECK(np_session(&c->ses, secret, pub, reply + 3, 1), "the session");
     crypto_wipe(secret, sizeof secret);
+    for (int i = 0; i < 16; i++)
+        if (!alive[i]) {
+            alive[i] = c;
+            break;
+        }
 }
 
 static void hello(Client *c, const char *name) {
@@ -1065,6 +1098,7 @@ static int seed_get_mode(const char *lobby, const char *password, const char *ou
 
 /* the bosses (NP_OBJ_BOSS, GROUP), as src/server.c runs them */
 static void wait_ms(int ms) {
+    keep_alive();
 #ifdef _WIN32
     Sleep((DWORD)ms);
 #else
@@ -1402,10 +1436,73 @@ static int boss_check(void) {
     return 0;
 }
 
+/* lines that go bad: what is left of a player whose line is dead, of one whose line stalls, and of a last word */
+static void big_motion(Client *c) {   /* (a motion as large as one can be, so a stalled line fills soon) */
+    static uint8_t m[NP_MAX_PAYLOAD - 1];
+    NpMotion mo;
+    memset(&mo, 0, sizeof mo);
+    mo.rot[3] = 1, memcpy(m, &mo, sizeof mo);
+    send_frame(c, NP_MOTION, m, sizeof m);
+}
+static int lines_check(void) {
+    Client a, s, f, r, mover[3];
+    uint8_t t, *pl;
+    size_t n;
+    /* (one that sends too fast is closed, and hears why: the server reads what it still sends before it closes) */
+    connect_to(&f), hello(&f, "Fast");
+    CHECK(join(&f, "lines-fast", "a long secret", &n) == NP_JOINED, "one joins a lobby of its own");
+    for (int k = 0; k < 40; k++) big_motion(&f);   /* (320 KB at once; 192 KB may go) */
+    CHECK(recv_frame(&f, 3000, &t, &pl, &n) && t == NP_ERROR && pl[0] == NP_ERR_RATE, "one closed for sending too fast is told why");
+    go_silent(&f);
+
+    connect_to(&a), hello(&a, "Amber");
+    CHECK(join(&a, "lines", "a long secret", &n) == NP_JOINED, "Amber makes the lobby");
+    connect_to(&s), hello(&s, "Sleeper");
+    CHECK(join(&s, "lines", "a long secret", &n) == NP_JOINED, "another joins it");
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_PEER_IN && pl[0] == s.id, "Amber hears them");
+    go_silent(&s);
+    const long long silent_at = now_ms();
+
+    /* (one who reads nothing for 20 s, three others moving by it: 3.5 MB it has no use for after) */
+    connect_to(&r), hello(&r, "Stalled");
+    CHECK(join(&r, "lines-far", "a long secret", &n) == NP_JOINED, "one joins a third lobby");
+    scene(&r, "HyruleField");
+    for (int k = 0; k < 3; k++) {
+        connect_to(&mover[k]), hello(&mover[k], "Mover");
+        CHECK(join(&mover[k], "lines-far", "a long secret", &n) == NP_JOINED, "three others join it");
+        scene(&mover[k], "HyruleField");
+    }
+    for (const long long until = now_ms() + 20000; now_ms() < until;) {
+        for (int k = 0; k < 3; k++) big_motion(&mover[k]);
+        for (const long long next = now_ms() + 140; now_ms() < next;)   /* (58 KB/s each, under the limit) */
+            for (int k = 0; k < 3; k++)
+                while (recv_frame(&mover[k], 1, &t, &pl, &n)) {}
+    }
+    uint8_t name[2 + NP_NAME] = {(uint8_t)NP_EV_NAME, (uint8_t)(NP_EV_NAME >> 8), 'R', 'e', 'n', 'a', 'm', 'e', 'd'};
+    send_frame(&mover[0], NP_EVENT, name, sizeof name);
+    int heard = 0;
+    for (const long long until = now_ms() + 8000; now_ms() < until && !heard;)
+        heard = recv_frame(&r, 1000, &t, &pl, &n) && t == NP_EVENT && pl[0] == mover[0].id && n == 1 + sizeof name && !memcmp(pl + 1, name, sizeof name);
+    CHECK(heard, "one who read nothing for 20 s is still in, and hears what was said after it");
+
+    /* (the one not heard since: gone for Amber after 30 s, Amber, who pings, still there) */
+    int gone = 0;
+    while (now_ms() < silent_at + 40000 && !gone) gone = recv_frame(&a, 1000, &t, &pl, &n) && t == NP_PEER_OUT && pl[0] == s.id;
+    CHECK(gone && now_ms() - silent_at >= 28000, "one not heard for 30 s is gone for the others, not before");
+    const uint8_t stamp[4] = {1, 2, 3, 4};
+    send_frame(&a, NP_PING, stamp, 4);
+    CHECK(recv_frame(&a, 3000, &t, &pl, &n) && t == NP_PONG && !memcmp(pl, stamp, 4), "one who pings stays");
+    printf("ok: a player not heard for 30 s gone for the others and one who pings not, one who reads nothing for 20 s kept and told what "
+           "matters after it, one closed for sending too fast told why\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
+#else
+    signal(SIGPIPE, SIG_IGN);   /* (a ping to one the server has closed) */
 #endif
     if (argc >= 5 && !strcmp(argv[1], "cleared")) {   /* (a stand-in tells the lobby it and player 1 beat Queen Gohma: NP_EV_CLEARED 0) */
         Client c;
@@ -1468,6 +1565,11 @@ int main(int argc, char **argv) {
         if (argc > 3) port = argv[3];
         return boss_check();
     }
+    if (argc >= 2 && !strcmp(argv[1], "lines")) {
+        if (argc > 2) host = argv[2];
+        if (argc > 3) port = argv[3];
+        return lines_check();
+    }
     if (argc >= 5 && !strcmp(argv[1], "peer")) {
         if (argc > 6) host = argv[6];
         if (argc > 7) port = argv[7];
@@ -1484,7 +1586,7 @@ int main(int argc, char **argv) {
             }
         return save_mode(argv[2], argv[3], nb, argv + 4);
     }
-    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | made [host] [port] | boss [host] [port] | seed [host] [port] | seed-put LOBBY PASSWORD FILE [seconds] [host] [port] | "
+    fprintf(stderr, "usage: %s smoke [host] [port] | objs [host] [port] | made [host] [port] | boss [host] [port] | lines [host] [port] | seed [host] [port] | seed-put LOBBY PASSWORD FILE [seconds] [host] [port] | "
                     "seed-get LOBBY PASSWORD OUT [host] [port] | peer LOBBY PASSWORD MAP [seconds] [host] [port] | save LOBBY PASSWORD "
                     "[f:HASH|k:KEY|d:HASH|s:HASH:STEP|a:HASH:CHANGE|v:HASH:VALUE...] [-- host port]\n", argv[0]);
     return 2;
